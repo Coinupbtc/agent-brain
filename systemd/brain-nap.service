@@ -1,0 +1,12 @@
+[Unit]
+Description=Brain daytime nap — fresh conversations become facts while the chat model is idle (brain-nap.timer)
+Documentation=file://%h/agent-brain/README.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/agent-brain/bin/brain-nap.sh
+TimeoutStartSec=55min
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=1G
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

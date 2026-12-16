@@ -1,0 +1,19 @@
+[Unit]
+Description=Brain warm recall daemon (unix socket ~/.local/state/brain/brain.sock) for agent hooks
+Documentation=file://%h/agent-brain/README.md
+# No After= on vault-cr-daemon: that unit is After=default.target, and the pair made an ordering cycle that
+# systemd broke by DELETING this start job at boot (11-03, 11-05: daemon dead until someone noticed).
+# Embeddings fail open to lexical recall while the cr daemon warms up, so no ordering is needed.
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/agent-brain/brain daemon
+Restart=always
+RestartSec=10
+MemoryMax=1536M
+MemorySwapMax=0
+OOMScoreAdjust=-100
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

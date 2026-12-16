@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agent Brain — Local-First Multi-Agent Memory</title>
+<style>
+  :root {
+    --obsidian: #07080B;
+    --obsidian-2: #0C0E13;
+    --panel: #10131A;
+    --panel-2: #141821;
+    --line: #1E2430;
+    --line-2: #2A3242;
+    --gold: #D9B46B;
+    --gold-dim: #8C7442;
+    --cyan: #38BDF8;
+    --cyan-dim: #1B6E93;
+    --text: #E8ECF3;
+    --muted: #8A94A6;
+    --muted-2: #5E6878;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body {
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background: var(--obsidian);
+  }
+
+  body {
+    font-family: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+
+  .stage {
+    position: relative;
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 50% 0%, #0E1118 0%, #07080B 62%);
+  }
+
+  /* Crisp architectural grid */
+  .grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(to right, rgba(255,255,255,0.028) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.028) 1px, transparent 1px);
+    background-size: 40px 40px;
+    background-position: -1px -1px;
+    pointer-events: none;
+  }
+
+  .grid-major {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(to right, rgba(217,180,107,0.055) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(217,180,107,0.055) 1px, transparent 1px);
+    background-size: 200px 200px;
+    background-position: -1px -1px;
+    pointer-events: none;
+  }
+
+  /* Corner registration marks */
+  .reg {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    border-color: var(--gold-dim);
+    opacity: 0.55;
+  }
+  .reg.tl { top: 22px; left: 22px; border-top: 1px solid; border-left: 1px solid; }
+  .reg.tr { top: 22px; right: 22px; border-top: 1px solid; border-right: 1px solid; }
+  .reg.bl { bottom: 22px; left: 22px; border-bottom: 1px solid; border-left: 1px solid; }
+  .reg.br { bottom: 22px; right: 22px; border-bottom: 1px solid; border-right: 1px solid; }
+
+  /* Top hairline */
+  .topline {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent 0%, var(--gold-dim) 18%, var(--gold) 50%, var(--gold-dim) 82%, transparent 100%);
+    opacity: 0.85;
+  }
+
+  .content {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    width: 1600px;
+    height: 900px;
+    padding: 0 64px;
+  }
+
+  /* ============ LEFT COLUMN ============ */
+  .left {
+    width: 680px;
+    flex: 0 0 680px;
+    padding-top: 96px;
+    padding-right: 40px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 26px;
+    white-space: nowrap;
+  }
+  .eyebrow .dot {
+    width: 6px; height: 6px;
+    background: var(--cyan);
+    box-shadow: 0 0 8px rgba(56,189,248,0.9);
+    border-radius: 50%;
+    flex: 0 0 6px;
+  }
+  .eyebrow .sep { color: var(--muted-2); }
+
+  h1 {
+    font-size: 92px;
+    line-height: 0.98;
+    font-weight: 800;
+    letter-spacing: -0.035em;
+    color: #F4F7FB;
+    margin-bottom: 26px;
+  }
+  h1 .accent {
+    color: var(--gold);
+    background: linear-gradient(180deg, #F0D79A 0%, #D9B46B 55%, #B08F4E 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .subtitle {
+    font-size: 18.5px;
+    line-height: 1.55;
+    color: var(--muted);
+    max-width: 600px;
+    margin-bottom: 34px;
+    font-weight: 400;
+  }
+  .subtitle strong { color: #C9D2E0; font-weight: 600; }
+  .subtitle .cy { color: var(--cyan); font-weight: 600; }
+
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 40px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 16px;
+    background: linear-gradient(180deg, #12161E 0%, #0D1016 100%);
+    border: 1px solid var(--line-2);
+    border-radius: 8px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #D6DEEA;
+    letter-spacing: 0.005em;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+  }
+  .pill .ic {
+    width: 7px; height: 7px;
+    border-radius: 2px;
+    background: var(--gold);
+    flex: 0 0 7px;
+  }
+  .pill.cy .ic { background: var(--cyan); }
+
+  /* Stat strip */
+  .stats {
+    display: flex;
+    gap: 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    padding: 18px 0;
+    margin-top: auto;
+    margin-bottom: 96px;
+  }
+  .stat {
+    flex: 1;
+    padding-right: 18px;
+    border-right: 1px solid var(--line);
+  }
+  .stat:last-child { border-right: none; padding-right: 0; }
+  .stat .num {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--gold);
+    letter-spacing: -0.01em;
+  }
+  .stat .lbl {
+    font-size: 10.5px;
+    letter-spacing: 0.13em;
+    text-transform: uppercase;
+    color: var(--muted-2);
+    margin-top: 5px;
+    font-weight: 600;
+  }
+
+  /* ============ RIGHT COLUMN ============ */
+  .right {
+    width: 780px;
+    flex: 0 0 780px;
+    padding-top: 78px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  .panel {
+    position: relative;
+    background: linear-gradient(180deg, #10141C 0%, #0B0E14 100%);
+    border: 1px solid var(--line-2);
+    border-radius: 14px;
+    box-shadow:
+      0 24px 60px rgba(0,0,0,0.55),
+      inset 0 1px 0 rgba(255,255,255,0.04);
+    overflow: hidden;
+  }
+  .panel::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(217,180,107,0.55), transparent);
+  }
+
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--line);
+    background: rgba(255,255,255,0.012);
+  }
+  .panel-title {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .panel-tag {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.1em;
+    color: var(--cyan);
+    padding: 3px 9px;
+    border: 1px solid rgba(56,189,248,0.32);
+    border-radius: 5px;
+    background: rgba(56,189,248,0.07);
+  }
+
+  /* ---- Hub diagram ---- */
+  .hub-panel { height: 372px; }
+  .hub-body {
+    position: relative;
+    height: 328px;
+    width: 100%;
+  }
+  .hub-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .agent {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 13px;
+    background: linear-gradient(180deg, #171C26 0%, #10141C 100%);
+    border: 1px solid #2E3748;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #DCE3EE;
+    white-space: nowrap;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.05);
+    z-index: 3;
+  }
+  .agent .led {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 7px rgba(56,189,248,0.85);
+    flex: 0 0 6px;
+  }
+  .agent.gold .led { background: var(--gold); box-shadow: 0 0 7px rgba(217,180,107,0.85); }
+
+  .core {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 4;
+    padding: 16px 22px;
+    background: linear-gradient(180deg, #1A1F2B 0%, #0E1219 100%);
+    border: 1px solid var(--gold);
+    border-radius: 12px;
+    text-align: center;
+    box-shadow:
+      0 0 0 1px rgba(217,180,107,0.18),
+      0 0 34px rgba(217,180,107,0.16),
+      0 14px 34px rgba(0,0,0,0.6);
+  }
+  .core .core-top {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 10px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 7px;
+    font-weight: 700;
+  }
+  .core .core-main {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 15px;
+    font-weight: 700;
+    color: #F2F6FC;
+    letter-spacing: -0.01em;
+  }
+  .core .core-sub {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 6px;
+    letter-spacing: 0.04em;
+  }
+
+  /* ---- Terminal ---- */
+  .term-panel { height: 268px; }
+  .term-body {
+    padding: 18px 22px;
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    font-size: 13.5px;
+    line-height: 1.72;
+    letter-spacing: -0.005em;
+  }
+  .term-line { white-space: pre; }
+  .prompt { color: var(--gold); font-weight: 700; }
+  .cmd { color: #EAF0F8; font-weight: 600; }
+  .bullet { color: var(--cyan); }
+  .fact-key { color: var(--cyan); font-weight: 600; }
+  .fact-val { color: #DDE5F0; }
+  .fact-meta { color: var(--muted-2); }
+  .sup { color: var(--gold); }
+  .sup-txt { color: #9AA5B6; }
+  .why { color: var(--muted); }
+  .why-arrow { color: var(--gold-dim); }
+
+  .term-dots {
+    display: flex;
+    gap: 7px;
+    align-items: center;
+  }
+  .term-dots span {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    background: #2A3242;
+  }
+  .term-dots span:nth-child(1) { background: #3A2E2E; }
+  .term-dots span:nth-child(2) { background: #3A3626; }
+  .term-dots span:nth-child(3) { background: #233A33; }
+
+  /* ============ FOOTER ============ */
+  .footer {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 62px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 64px;
+    border-top: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(10,12,17,0.6) 0%, rgba(7,8,11,0.95) 100%);
+    z-index: 5;
+  }
+  .footer-left {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 12px;
+    letter-spacing: 0.06em;
+    color: var(--muted-2);
+  }
+  .footer-left .g { color: var(--gold-dim); }
+  .footer-right {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 12.5px;
+    letter-spacing: 0.02em;
+    color: var(--gold);
+    font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="grid"></div>
+  <div class="grid-major"></div>
+  <div class="topline"></div>
+  <div class="reg tl"></div>
+  <div class="reg tr"></div>
+  <div class="reg bl"></div>
+  <div class="reg br"></div>
+
+  <div class="content">
+    <!-- LEFT -->
+    <div class="left">
+      <div class="eyebrow">
+        <span class="dot"></span>
+        <span>LOCAL-FIRST MULTI-AGENT MEMORY</span>
+        <span class="sep">·</span>
+        <span>SQLITE FTS5</span>
+        <span class="sep">·</span>
+        <span>STDLIB PYTHON</span>
+      </div>
+
+      <h1>Agent <span class="accent">Brain</span></h1>
+
+      <p class="subtitle">
+        One shared dated-fact memory across <strong>Claude Code</strong>, <strong>Codex</strong>,
+        <strong>Cursor</strong>, <strong>Antigravity</strong>, <strong>Hermes</strong>, and <strong>Grok</strong>.
+        Supersede history (<span class="cy">⟲</span>) built in. Zero cloud vector DB.
+      </p>
+
+      <div class="pills">
+        <div class="pill"><span class="ic"></span>Dated Facts + ⟲ History</div>
+        <div class="pill cy"><span class="ic"></span>Multi-Agent Hooks</div>
+        <div class="pill"><span class="ic"></span>Zero Cloud DB</div>
+        <div class="pill cy"><span class="ic"></span>MIT · Pure Python</div>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="num">6</div>
+          <div class="lbl">Agents Wired</div>
+        </div>
+        <div class="stat">
+          <div class="num">FTS5</div>
+          <div class="lbl">Local Index</div>
+        </div>
+        <div class="stat">
+          <div class="num">⟲</div>
+          <div class="lbl">Supersede Log</div>
+        </div>
+        <div class="stat">
+          <div class="num">0</div>
+          <div class="lbl">Cloud Calls</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT -->
+    <div class="right">
+      <!-- HUB PANEL -->
+      <div class="panel hub-panel">
+        <div class="panel-head">
+          <div class="panel-title">Shared Memory Fabric</div>
+          <div class="panel-tag">brain.db · WAL</div>
+        </div>
+        <div class="hub-body">
+          <svg class="hub-svg" viewBox="0 0 780 328" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="wire" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stop-color="#8C7442" stop-opacity="0.35"/>
+                <stop offset="50%" stop-color="#D9B46B" stop-opacity="0.95"/>
+                <stop offset="100%" stop-color="#8C7442" stop-opacity="0.35"/>
+              </linearGradient>
+              <linearGradient id="wireV" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#8C7442" stop-opacity="0.35"/>
+                <stop offset="50%" stop-color="#D9B46B" stop-opacity="0.95"/>
+                <stop offset="100%" stop-color="#8C7442" stop-opacity="0.35"/>
+              </linearGradient>
+            </defs>
+
+            <!-- Left agents -> core -->
+            <path d="M 150 62 C 250 62, 300 164, 372 164" fill="none" stroke="url(#wire)" stroke-width="1.6"/>
+            <path d="M 150 128 C 250 128, 300 164, 372 164" fill="none" stroke="url(#wire)" stroke-width="1.6"/>
+            <path d="M 150 194 C 250 194, 300 164, 372 164" fill="none" stroke="url(#wire)" stroke-width="1.6"/>
+
+            <!-- Right agents -> core -->
+            <path d="M 630 62 C 530 62, 480 164, 408 164" fill="none" stroke="url(#wire)" stroke-width="1.6"/>
+            <path d="M 630 128 C 530 128, 480 164, 408 164" fill="none" stroke="url(#wire)" stroke-width="1.6"/>
+            <path d="M 630 194 C 530 194, 480 164, 408 164" fill="none" stroke="url(#wire)" stroke-width="1.6"/>
+
+            <!-- Junction nodes -->
+            <circle cx="372" cy="164" r="3.2" fill="#D9B46B"/>
+            <circle cx="408" cy="164" r="3.2" fill="#D9B46B"/>
+
+            <!-- Pulse dots -->
+            <circle cx="262" cy="112" r="2.4" fill="#38BDF8"/>
+            <circle cx="518" cy="112" r="2.4" fill="#38BDF8"/>
+            <circle cx="262" cy="216" r="2.4" fill="#38BDF8"/>
+            <circle cx="518" cy="216" r="2.4" fill="#38BDF8"/>
+
+            <!-- Baseline ticks -->
+            <line x1="40" y1="300" x2="740" y2="300" stroke="#1E2430" stroke-width="1"/>
+            <line x1="40" y1="300" x2="40" y2="292" stroke="#2A3242" stroke-width="1"/>
+            <line x1="740" y1="300" x2="740" y2="292" stroke="#2A3242" stroke-width="1"/>
+          </svg>
+
+          <!-- Left agents -->
+          <div class="agent" style="left: 34px; top: 44px;"><span class="led"></span>Claude Code</div>
+          <div class="agent gold" style="left: 34px; top: 110px;"><span class="led"></span>Codex</div>
+          <div class="agent" style="left: 34px; top: 176px;"><span class="led"></span>Antigravity</div>
+
+          <!-- Right agents -->
+          <div class="agent gold" style="right: 34px; top: 44px;"><span class="led"></span>Cursor</div>
+          <div class="agent" style="right: 34px; top: 110px;"><span class="led"></span>Hermes</div>
+          <div class="agent gold" style="right: 34px; top: 176px;"><span class="led"></span>Grok</div>
+
+          <!-- Core -->
+          <div class="core">
+            <div class="core-top">Shared Core</div>
+            <div class="core-main">SQLite FTS5 · brain.db</div>
+            <div class="core-sub">dated facts · supersede chain · local only</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TERMINAL PANEL -->
+      <div class="panel term-panel">
+        <div class="panel-head">
+          <div class="term-dots"><span></span><span></span><span></span></div>
+          <div class="panel-title">brain recall — live output</div>
+          <div class="panel-tag">CLI</div>
+        </div>
+        <div class="term-body">
+          <div class="term-line"><span class="prompt">$</span> <span class="cmd">brain recall "inference port"</span></div>
+          <div class="term-line"><span class="bullet">•</span> <span class="fact-key">[inference]</span> <span class="fact-val">Chat endpoint runs on :8888 (TP4 ring)</span> <span class="fact-meta">— 2026-12-10 · 2 sources</span></div>
+          <div class="term-line">  <span class="sup">⟲</span> <span class="sup-txt">replaced: Initial single-node bring-up on :8889 — 2026-11-02</span></div>
+          <div class="term-line">  <span class="why-arrow">↳</span> <span class="why">why: Unified endpoint across all local coding agents</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FOOTER -->
+  <div class="footer">
+    <div class="footer-left">agent-brain <span class="g">·</span> local SQLite FTS5 <span class="g">·</span> zero telemetry <span class="g">·</span> MIT</div>
+    <div class="footer-right">github.com/Coinupbtc/agent-brain</div>
+  </div>
+</div>
+</body>
+</html>

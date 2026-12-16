@@ -1,0 +1,13 @@
+[Unit]
+Description=Brain nightly sleep — conversations become facts, unused fades, dreams, Obsidian pages (started by night-queue standing job)
+Documentation=file://%h/agent-brain/README.md
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/agent-brain/bin/brain-sleep.sh
+TimeoutStartSec=9h
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=1G
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

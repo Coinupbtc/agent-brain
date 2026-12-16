@@ -1,0 +1,13 @@
+data/
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+*.bak-*
+logs/

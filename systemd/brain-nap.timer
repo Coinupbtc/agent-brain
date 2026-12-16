@@ -1,0 +1,10 @@
+[Unit]
+Description=Brain daytime nap, hourly 07:25–23:25 (the sleep owns 00:30–06:30)
+
+[Timer]
+OnCalendar=*-*-* 07..23:25:00
+RandomizedDelaySec=120
+Persistent=false
+
+[Install]
+WantedBy=timers.target

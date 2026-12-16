@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""brain — the house memory. One shared local memory for every CLI coding agent (Claude Code, Codex, Cursor, Antigravity, Hermes, Grok, and you).
+
+  brain recall "question"          facts I remember (now-true first; history when it matters)
+  brain when "thing" [--at DATE]   timeline of a thing, or what was true on a date
+  brain why "decision"             reasons + the exact words they came from
+  brain episodes "words"           search every conversation (exact words, dates)
+  brain remember "fact" --topic T  add a fact (you/agents); --pin = never auto-replaced
+  brain correct FACT_ID "new"      fix a fact (old one kept as history)
+  brain forget FACT_ID             retire a fact (kept, never surfaces)
+  brain show FACT_ID               a fact with its sources and history
+  brain stats                      what the brain holds
+  brain sleep                      nightly: ingest, consolidate, decay, digest, dream, pages
+  brain nap                        daytime: learn fresh conversations/notes while the engine is idle
+  brain hot [--days 7]             what the owner's week is about (subjects by recent mentions)
+  brain digest [--subject S]       (re)write the gist paragraph of subjects whose facts changed
+  brain ingest | scan | consolidate | pages | dream | decay | eval   (steps)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from brainlib import config, db  # noqa: E402
+
+
+def _log_setup(verbose: bool = False) -> None:
+    config.LOGS.mkdir(parents=True, exist_ok=True)
+    os.chmod(config.LOGS, 0o700)  # logs carry fact text: owner only
+    handlers = [logging.FileHandler(config.LOGS / "brain.log")]
+    if verbose or sys.stderr.isatty():
+        handlers.append(logging.StreamHandler(sys.stderr))
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+
+def cmd_ingest(a) -> int:
+    from brainlib import sources
+    conn = db.open_db()
+    out = sources.ingest_all(conn)
+    print(json.dumps(out if a.json else out["total"]))
+    return 1 if any("error" in v for v in out.values() if isinstance(v, dict)) else 0
+
+
+def cmd_scan(a) -> int:
+    from brainlib import sources
+    conn = db.open_db()
+    notes = sources.scan_notes(conn, max_tier=a.max_tier)
+    eps = sources.queue_episodes(conn)
+    print(json.dumps({"notes_queued": notes, "episodes_queued": eps}))
+    return 0
+
+
+def cmd_learn(a) -> int:
+    """Queue specific files at tier 0 and process them now (agents: 'learn this note')."""
+    from brainlib import consolidate, sources
+    if a.full:   # read the whole note again even where the brain already learned it (default: only what changed)
+        config.DELTA = False
+    conn = db.open_db()
+    for p in a.paths:
+        path = Path(p).expanduser().resolve()
+        text = path.read_text(errors="replace")
+        h = sources.sha(text)
+        d = sources.note_date(path, text)
+        conn.execute("INSERT INTO notes(path, sha, kind, src_date, seen_at) VALUES (?,?,?,?,?) ON CONFLICT(path) "
+                     "DO UPDATE SET sha=excluded.sha, src_date=excluded.src_date", (str(path), h, "manual", d, db.now_utc()))
+        conn.execute("INSERT OR REPLACE INTO work(ref, kind, source_ref, sha, tier, status, src_date, queued_at, meta) "
+                     "VALUES (?,?,?,?,0,'pending',?,?,?)",
+                     (f"note:{path}@{h[:10]}", "note", str(path), h, d, db.now_utc(), json.dumps({"kind": "manual"})))
+    conn.commit()
+    stats = consolidate.run(workers=1, tiers=(0,))
+    print(json.dumps(stats, indent=1))
+    return 0 if not stats["failed"] else 1
+
+
+def cmd_consolidate(a) -> int:
+    from brainlib import consolidate
+    deadline = time.time() + a.minutes * 60 if a.minutes else None
+    tiers = tuple(int(x) for x in a.tiers.split(","))
+    kinds = tuple(a.kinds.split(","))
+    stats = consolidate.run(limit=a.limit, workers=a.workers, deadline=deadline, tiers=tiers, kinds=kinds)
+    print(json.dumps(stats, indent=1))
+    return 0
+
+
+def cmd_stats(a) -> int:
+    conn = db.open_db(readonly=True)
+    q = lambda s, *p: conn.execute(s, p).fetchall()  # noqa: E731
+    out = {
+        "facts": dict(q("SELECT status, COUNT(*) FROM facts GROUP BY status")),
+        "by_topic": dict(q("SELECT topic, COUNT(*) FROM facts WHERE status IN ('active','disputed') "
+                           "GROUP BY topic ORDER BY 2 DESC")),
+        "episodes": q("SELECT COUNT(*) FROM episodes")[0][0],
+        "turns": q("SELECT COUNT(*) FROM turns")[0][0],
+        "your_turns": q("SELECT COUNT(*) FROM turns WHERE role='user'")[0][0],
+        "work": {f"{k}/{s}": n for k, s, n in q("SELECT kind, status, COUNT(*) FROM work GROUP BY kind, status")},
+        "links": q("SELECT COUNT(*) FROM links")[0][0],
+        "generation": db.generation(conn),
+    }
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+def cmd_recall(a, mode: str = "recall") -> int:
+    from brainlib import recall
+    q = " ".join(a.query)
+    if mode == "when" and not getattr(a, "at", None):
+        items = recall.timeline(q)
+        if a.json:
+            print(json.dumps(items, indent=1, default=str))
+            return 0
+        if not items:
+            print("  (nothing remembered about that yet)")
+            return 0
+        print(f"🧠 How \"{items[0]['timeline_of']}\" changed (oldest first):")
+        for it in items:
+            span = f"{it['since']} → {it['valid_to'] or ('now' if it['status'] == 'active' else '?')}"
+            print(f"• {span} [{it['status']}] {it['statement']} · {it['id']}")
+        return 0
+    res = recall.query(q, k=a.k, at=getattr(a, "at", None), mode=mode, touch=not a.no_touch,
+                       deep=getattr(a, "deep", False))
+    if a.json:
+        print(json.dumps(res, indent=1, default=str))
+    else:
+        print(recall.render(res, width=0 if a.full else 260))
+    return 0
+
+
+def cmd_episodes(a) -> int:
+    from brainlib import recall
+    q = " ".join(a.query)
+    hits = recall.search_episodes(q, k=a.k, since=a.since, role=a.role)
+    for h in hits:
+        print(f"• {h['when']} · {h['source']} · {h['who']} — {h['snippet']}\n  ({h['episode']} #{h['seq']})")
+    if not hits:
+        print("no matching conversation")
+    return 0
+
+
+def cmd_show(a) -> int:
+    from brainlib import recall
+    print(recall.show(a.fact_id))
+    return 0
+
+
+def cmd_remember(a) -> int:
+    from brainlib import edits
+    fid = edits.remember(" ".join(a.statement), topic=a.topic, subject=a.subject, kind=a.kind,
+                         why=a.why or "", pin=a.pin, who=a.who)
+    print(fid)
+    return 0
+
+
+def cmd_correct(a) -> int:
+    from brainlib import edits
+    print(edits.correct(a.fact_id, " ".join(a.statement), who=a.who))
+    return 0
+
+
+def cmd_forget(a) -> int:
+    from brainlib import edits
+    edits.forget(a.fact_id, reason=a.reason or "", who=a.who)
+    print(f"retired {a.fact_id}")
+    return 0
+
+
+def cmd_pages(a) -> int:
+    from brainlib import pages
+    print(json.dumps(pages.run(dry=a.dry), indent=1))
+    return 0
+
+
+def cmd_decay(a) -> int:
+    from brainlib import memory
+    print(json.dumps(memory.decay(db.open_db())))
+    return 0
+
+
+def cmd_settle(a) -> int:
+    from brainlib import settle
+    dl = time.time() + a.minutes * 60 if a.minutes else None
+    print(json.dumps(settle.run(max_changes=a.max, deadline=dl, workers=a.workers, late_max_calls=a.late_calls)))
+    return 0
+
+
+def cmd_delta_seed(a) -> int:
+    """Baselines for delta learning: every note whose current version was learned, plus (vault) the exact learned
+    version from git for notes edited since. Safe to re-run."""
+    from brainlib import db, delta, sources
+    conn = db.open_db()
+    out = sources.scan_notes(conn)
+    git = 0
+    for (path,) in conn.execute("SELECT DISTINCT source_ref FROM work WHERE kind = 'note' AND status = 'pending'").fetchall():
+        if delta.seed_from_git(conn, path):
+            git += 1
+    conn.commit()
+    n = conn.execute("SELECT COUNT(*) FROM note_blocks").fetchone()[0]
+    print(json.dumps({"scan": out, "seeded_from_git": git, "baselines": n}))
+    return 0
+
+
+def cmd_court(a) -> int:
+    from brainlib import court
+    dl = time.time() + a.minutes * 60 if a.minutes else None
+    print(json.dumps(court.run(max_pairs=a.max, deadline=dl, workers=a.workers), indent=1))
+    return 0
+
+
+def cmd_reality(a) -> int:
+    from brainlib import settle
+    print(json.dumps(settle.reality_check(max_facts=a.max)))
+    return 0
+
+
+def cmd_dream(a) -> int:
+    from brainlib import dream
+    if a.list_status is not None:
+        conn = db.open_db(readonly=True)
+        print(json.dumps(dream.list_dreams(conn, status=a.list_status), indent=1))
+        return 0
+    for st, lid in (("accepted", a.accept), ("dismissed", a.dismiss), ("done", a.done)):
+        if lid is not None:
+            conn = db.open_db()
+            ok = dream.set_status(conn, lid, st, note=a.note or "")
+            print(json.dumps({"ok": ok, "id": lid, "status": st}))
+            return 0 if ok else 1
+    print(json.dumps(dream.run(n=a.n), indent=1))
+    return 0
+
+
+def cmd_entities(a) -> int:
+    from brainlib import entities, index
+    conn = db.open_db(readonly=(a.action == "stats"))
+    if a.action == "stats":
+        print(json.dumps(entities.stats(conn), indent=1))
+        return 0
+    ix = index.VecIndex.load(conn) if a.embed else None
+    print(json.dumps(entities.consolidate_subjects(
+        conn, ix=ix, dry_run=a.dry_run, max_merges=a.limit, use_embeddings=a.embed), indent=1))
+    return 0
+
+
+def cmd_loops(a) -> int:
+    from brainlib import loops
+    conn = db.open_db(readonly=(a.action == "list"))
+    if a.action == "list":
+        rows = loops.top_open(conn, limit=a.limit)
+        if a.json:
+            print(json.dumps(rows, indent=1))
+        else:
+            for r in rows:
+                due = f" (due {r['due_date']})" if r.get("due_date") else ""
+                wt = f" [waiting: {r['waiting_on']}]" if r.get("waiting_on") else ""
+                print(f"{r['id']}  [{r['topic']}] P{r['priority']} {r['title']}{due}{wt}")
+            if not rows:
+                print("(no open loops)")
+        return 0
+    if a.action == "sync":
+        print(json.dumps(loops.sync_from_facts(conn), indent=1))
+        return 0
+    if a.action == "add":
+        title = " ".join(a.rest).strip()
+        if not title:
+            print("error: title required", file=sys.stderr)
+            return 2
+        print(json.dumps(loops.add(conn, title=title, topic=a.topic, due_date=a.due,
+                                   waiting_on=a.waiting, priority=a.priority), indent=1))
+        return 0
+    if a.action in ("done", "park", "waiting", "open"):
+        if not a.rest:
+            print("error: loop id required", file=sys.stderr)
+            return 2
+        st = "parked" if a.action == "park" else a.action
+        ok = loops.set_status(conn, a.rest[0], st)
+        print(json.dumps({"ok": ok, "id": a.rest[0], "status": st}))
+        return 0 if ok else 1
+    return 2
+
+
+def cmd_gaps(a) -> int:
+    from brainlib import telemetry
+    conn = db.open_db(readonly=True)
+    print(json.dumps(telemetry.gap_report(conn, days=a.days, write_page=a.write), indent=1))
+    return 0
+
+
+def cmd_pins(a) -> int:
+    from brainlib import telemetry
+    conn = db.open_db(readonly=a.dry_run)
+    print(json.dumps(telemetry.curate_pins(conn, target_max=a.max, dry_run=a.dry_run), indent=1))
+    return 0
+
+
+def cmd_feeds(a) -> int:
+    from brainlib import feeds
+    conn = db.open_db()
+    print(json.dumps(feeds.sync_all(conn, git_days=a.days), indent=1))
+    return 0
+
+
+def cmd_sleep(a) -> int:
+    from brainlib import sleep
+    return sleep.run(until=a.until, workers=a.workers, max_items=a.max_items)
+
+
+def cmd_nap(a) -> int:
+    from brainlib import nap
+    out = nap.run(max_items=a.max_items, workers=a.workers, minutes=a.minutes or None)
+    c = out.get("consolidate") or {}
+    if out.get("skipped"):
+        print(f"brain nap skipped: {out['skipped']}")
+    else:
+        extra = []
+        if (out.get("court") or {}).get("ruled"):
+            extra.append(f"court {out['court']['ruled']} ruled")
+        if out.get("settle"):
+            st = out["settle"]
+            extra.append(f"settle {st.get('changes', 0)} changes + {st.get('late_judged', 0)} late, "
+                         f"{st.get('retired', 0)} retired, {st.get('changes_waiting', 0)} waiting")
+        if out.get("catch_up_skipped"):
+            extra.append("skipped " + "; ".join(out["catch_up_skipped"]))
+        print(f"brain nap ok: fresh {out.get('fresh_pending', 0)} → done {c.get('done', 0)}, "
+              f"left {out.get('fresh_left', out.get('fresh_pending', 0))}, embedded {out.get('embedded', 0)}"
+              + (f" · STOPPED: {c['stopped']}" if c.get("stopped") else "") + ("".join(f" · {x}" for x in extra)))
+    return 0 if out.get("ok", True) else 1
+
+
+def cmd_hot(a) -> int:
+    from brainlib import recall
+    rows = recall.hot_subjects(days=a.days, n=a.n)
+    if a.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    print(f"🔥 What the last {a.days} days were about:")
+    for r in rows:
+        print(f"• [{r['topic']}] {r['subject']} — {r['facts']} facts, score {r['score']}, last {r['last']}")
+        for st in r["latest"][:1]:
+            print(f"    {st[:200]}")
+    return 0
+
+
+def cmd_digest(a) -> int:
+    from brainlib import digest
+    if a.subject:
+        conn = db.open_db()
+        text = digest.write_one(conn, a.subject, digest._sha(conn, a.subject))
+        print(text or "(the model declined: facts too thin or mixed)")
+        return 0
+    print(json.dumps(digest.run(max_subjects=a.max), indent=1))
+    return 0
+
+
+def cmd_daemon(a) -> int:
+    from brainlib import daemon
+    return daemon.serve()
+
+
+def cmd_maintain(a) -> int:
+    """Deterministic hygiene: merge case/alias subjects, expire valid_to, archive stale non-owner disputes."""
+    from brainlib import court, digest, entities, settle
+    conn = db.open_db()
+    out = {
+        "subjects": digest.merge_case_subjects(conn),
+        "entities": entities.consolidate_subjects(conn, max_merges=100),
+        "expired_valid_to": settle.expire_past_valid_to(conn),
+        "disputes_archived": court.archive_stale_non_owner(conn, older_than_days=30),
+    }
+    if a.requeue_failed:
+        n = conn.execute("UPDATE work SET status='pending', attempts=0, error=NULL WHERE status='failed'").rowcount
+        conn.commit()
+        out["requeued_failed"] = n
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+def cmd_eval(a) -> int:
+    from brainlib import evalq
+    return evalq.main(a.args)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="brain", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("ingest", help="copy new conversation turns into the episode store (no LLM)")
+    p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_ingest)
+    p = sub.add_parser("scan", help="queue new/changed notes and quiet episodes for consolidation")
+    p.add_argument("--max-tier", type=int, default=4); p.set_defaults(fn=cmd_scan)
+    p = sub.add_parser("learn", help="learn specific files now"); p.add_argument("paths", nargs="+")
+    p.add_argument("--full", action="store_true", help="whole note, not just what changed since it was last learned")
+    p.set_defaults(fn=cmd_learn)
+    p = sub.add_parser("consolidate", help="turn queued work into facts")
+    p.add_argument("--limit", type=int, default=0); p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--minutes", type=float, default=0); p.add_argument("--tiers", default="0,1,2,3,4")
+    p.add_argument("--kinds", default="note,episode"); p.set_defaults(fn=cmd_consolidate)
+    p = sub.add_parser("stats"); p.set_defaults(fn=cmd_stats)
+
+    for name, mode, hlp in (("recall", "recall", "what do I remember about…"),
+                            ("when", "when", "timeline / what was true on a date"),
+                            ("why", "why", "reasons and the words they came from")):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("query", nargs="+"); p.add_argument("-k", type=int, default=8)
+        p.add_argument("--at", help="YYYY-MM-DD: what was true then"); p.add_argument("--json", action="store_true")
+        p.add_argument("--full", action="store_true"); p.add_argument("--deep", action="store_true",
+                                                                     help="include faded and retired facts")
+        p.add_argument("--no-touch", action="store_true", help="don't count this as remembering")
+        p.set_defaults(fn=lambda a, m=mode: cmd_recall(a, m))
+    p = sub.add_parser("episodes", help="search the exact words of every conversation")
+    p.add_argument("query", nargs="+"); p.add_argument("-k", type=int, default=8)
+    p.add_argument("--since"); p.add_argument("--role", choices=["user", "assistant"]); p.set_defaults(fn=cmd_episodes)
+    p = sub.add_parser("show"); p.add_argument("fact_id"); p.set_defaults(fn=cmd_show)
+
+    who = os.environ.get("BRAIN_WHO", "agent")
+    p = sub.add_parser("remember"); p.add_argument("statement", nargs="+")
+    p.add_argument("--topic", required=True, choices=list(config.TOPICS)); p.add_argument("--subject", default="")
+    p.add_argument("--kind", default="state", choices=config.KINDS); p.add_argument("--why", default="")
+    p.add_argument("--pin", action="store_true"); p.add_argument("--who", default=who); p.set_defaults(fn=cmd_remember)
+    p = sub.add_parser("correct"); p.add_argument("fact_id"); p.add_argument("statement", nargs="+")
+    p.add_argument("--who", default=who); p.set_defaults(fn=cmd_correct)
+    p = sub.add_parser("forget"); p.add_argument("fact_id"); p.add_argument("--reason", default="")
+    p.add_argument("--who", default=who); p.set_defaults(fn=cmd_forget)
+
+    p = sub.add_parser("pages", help="import your edits, then rewrite the Obsidian pages")
+    p.add_argument("--dry", action="store_true"); p.set_defaults(fn=cmd_pages)
+    p = sub.add_parser("decay"); p.set_defaults(fn=cmd_decay)
+    p = sub.add_parser("dream"); p.add_argument("-n", type=int, default=2)
+    p.add_argument("--list", dest="list_status", nargs="?", const="open", default=None)
+    p.add_argument("--accept", type=int, default=None); p.add_argument("--dismiss", type=int, default=None)
+    p.add_argument("--done", type=int, default=None); p.add_argument("--note", default="")
+    p.set_defaults(fn=cmd_dream)
+    p = sub.add_parser("entities", help="canonical entity registry and subject consolidation")
+    p.add_argument("action", nargs="?", default="stats", choices=["stats", "consolidate"])
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--limit", type=int, default=500)
+    p.add_argument("--embed", action="store_true"); p.set_defaults(fn=cmd_entities)
+    p = sub.add_parser("loops", help="unified open-loop and commitment ledger")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "sync", "add", "done", "park", "waiting", "open"])
+    p.add_argument("rest", nargs="*"); p.add_argument("--topic", default="ops"); p.add_argument("--due", default=None)
+    p.add_argument("--waiting", default=""); p.add_argument("--priority", type=int, default=2)
+    p.add_argument("--limit", type=int, default=20); p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_loops)
+    p = sub.add_parser("gaps", help="recall telemetry and zero-hit gap report")
+    p.add_argument("--days", type=int, default=7); p.add_argument("--write", action="store_true")
+    p.set_defaults(fn=cmd_gaps)
+    p = sub.add_parser("pins", help="curate durable pinned=1 invariants")
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--max", type=int, default=40)
+    p.set_defaults(fn=cmd_pins)
+    p = sub.add_parser("feeds", help="sync opt-in local feeds (deadlines, git milestones, H2C prints)")
+    p.add_argument("--days", type=int, default=7); p.set_defaults(fn=cmd_feeds)
+    p = sub.add_parser("reality", help="old stack facts vs CURRENT.md (live truth)")
+    p.add_argument("--max", type=int, default=150); p.set_defaults(fn=cmd_reality)
+    p = sub.add_parser("settle", help="facts that a change made out of date become history")
+    p.add_argument("--max", type=int, default=None, help="changes to cascade (default: until done / --minutes)")
+    p.add_argument("--minutes", type=float, default=0); p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--late-calls", type=int, default=None, help="cap on late-arrival model calls")
+    p.set_defaults(fn=cmd_settle)
+    p = sub.add_parser("delta-seed", help="baselines for delta learning (deploy / repair)")
+    p.set_defaults(fn=cmd_delta_seed)
+    p = sub.add_parser("court", help="judge disputed pairs with both sides' evidence")
+    p.add_argument("--max", type=int, default=None); p.add_argument("--minutes", type=float, default=0)
+    p.add_argument("--workers", type=int, default=None); p.set_defaults(fn=cmd_court)
+    p = sub.add_parser("sleep", help="the nightly cycle")
+    p.add_argument("--until", default="05:30", help="local HH:MM to stop consolidating (pages/brief before the 06:35 gazette)")
+    p.add_argument("--workers", type=int, default=None); p.add_argument("--max-items", type=int, default=0)
+    p.set_defaults(fn=cmd_sleep)
+    p = sub.add_parser("nap", help="daytime learning of fresh conversations while the engine is idle")
+    p.add_argument("--max-items", type=int, default=None); p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--minutes", type=float, default=0); p.set_defaults(fn=cmd_nap)
+    p = sub.add_parser("hot", help="subjects the last days were about (feeds the research scanner)")
+    p.add_argument("--days", type=int, default=7); p.add_argument("-n", type=int, default=12)
+    p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_hot)
+    p = sub.add_parser("digest", help="gist paragraphs for subjects whose facts changed")
+    p.add_argument("--max", type=int, default=None); p.add_argument("--subject", default="")
+    p.set_defaults(fn=cmd_digest)
+    p = sub.add_parser("daemon", help="serve fast recall on a unix socket"); p.set_defaults(fn=cmd_daemon)
+    p = sub.add_parser("maintain", help="merge case-colliding subjects, expire past valid_to, optionally requeue failed")
+    p.add_argument("--requeue-failed", action="store_true"); p.set_defaults(fn=cmd_maintain)
+    p = sub.add_parser("eval", help="scoreboard"); p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_eval)
+
+    a = ap.parse_args()
+    # Set /proc/self/comm="brain" so earlyoom --avoid '...|brain|...' protects brain-daemon/nap/sleep (2026-12-04).
+    try:
+        import ctypes  # noqa: PLC0415
+        ctypes.CDLL("libc.so.6").prctl(15, b"brain\0", 0, 0, 0)
+    except Exception:  # noqa: BLE001
+        pass
+    _log_setup(a.verbose)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

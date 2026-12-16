@@ -1,0 +1,10 @@
+[Unit]
+Description=Brain hourly ingest (exact words of every conversation, same day)
+
+[Timer]
+OnCalendar=*-*-* *:07:00
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target
